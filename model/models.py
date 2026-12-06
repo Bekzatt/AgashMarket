@@ -13,7 +13,7 @@ class Base(DeclarativeBase):
 
 
 class TempProduct(Base):
-    """История прихода товара (меню «Приход»). Каждая запись прибавляет количество на склад."""
+    """История прихода товара (меню «Товар қосу»). Каждая запись прибавляет количество на склад."""
     __tablename__ = "tempProducts"
     id = mapped_column(Integer, primary_key=True)
     name = mapped_column("Названия", Unicode, nullable=False)
@@ -56,6 +56,8 @@ class SaleMixin:
     nameCustomer = mapped_column("Имя покупателя", Unicode, nullable=False)
     phoneNumberCustomer = mapped_column("Телефон номер покупателя", String, nullable=False)
     paymentType = mapped_column("Тип оплаты", Unicode, nullable=False)
+    # только для «Аралас»: сколько из суммы оплачено Kaspi, остальное — наличными
+    kaspiPart = mapped_column("Сумма Kaspi", Integer, nullable=True)
     fioSeller = mapped_column("Имя продавца", Unicode, nullable=False)
     createAt = mapped_column(String, nullable=True)
     productId = mapped_column(Integer, nullable=False)
@@ -65,7 +67,7 @@ class SaleMixin:
             "nameProduct": self.nameProduct, "count": self.count, "summa": self.summa,
             "sysprice": self.sysprice, "nameCustomer": self.nameCustomer,
             "phoneNumberCustomer": self.phoneNumberCustomer, "paymentType": self.paymentType,
-            "fioSeller": self.fioSeller, "createAt": self.createAt, "productId": self.productId,
+            "kaspiPart": self.kaspiPart, "fioSeller": self.fioSeller, "createAt": self.createAt, "productId": self.productId,
         }
 
 

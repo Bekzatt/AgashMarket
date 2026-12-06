@@ -428,7 +428,7 @@ def scan_to_cart(seller: str, code, payment_type=CASH, customer="", phone="") ->
         product = s.scalar(select(Product).where(Product.barcode == code))
         if not product:
             raise AppError(f"Товар со штрих-кодом {code} не найден.\n"
-                           "Присвойте код товару на «Складе» или при «Приходе».")
+                           "Присвойте код товару на «Складе» или в «Товар қосу».")
         price = unit_sale_price(s, product)
         if price is None:
             return ScanResult(product)
@@ -481,6 +481,32 @@ def _cart_input(product_id, count, summa, payment_type, customer, phone):
     return count, summa, customer, phone
 
 
+def mixed_split(payment_type, summa, kaspi):
+    """Для «Аралас» — сколько Kaspi (остальное наличными); для других типов — None."""
+    if payment_type != MIXED:
+        return None
+    kaspi = _int(kaspi or 0, "Сумма Kaspi")
+    if not 0 < kaspi < summa:
+        raise AppError(f"Аралас: укажите, сколько оплачено Kaspi — от 1 до {money(max(summa - 1, 1))} ₸, "
+                       "остальное посчитается наличными.\n"
+                       "Если всё оплачено одним способом, выберите «Наличка» или «Каспи».")
+    return kaspi
+
+
+def split_amounts(payment_type, summa, kaspi_part):
+    """{способ: сумма} с разбивкой «Аралас» на наличные и Kaspi (старые записи без разбивки — как MIXED)."""
+    if payment_type == MIXED and kaspi_part is not None:
+        return {CASH: summa - kaspi_part, KASPI: kaspi_part}
+    return {payment_type: summa}
+
+
+def payment_text(payment_type, summa, kaspi_part) -> str:
+    """«Аралас (Kaspi 3 000 + нал 2 000)» — для таблиц, чека и Telegram."""
+    if payment_type == MIXED and kaspi_part is not None:
+        return f"{MIXED} (Kaspi {money(kaspi_part)} + нал {money(summa - kaspi_part)})"
+    return payment_type
+
+
 def _check_stock(s, product, count, already_in_this_item=0):
     available = available_quantity(s, product) + already_in_this_item
     if count > available:
@@ -488,8 +514,10 @@ def _check_stock(s, product, count, already_in_this_item=0):
                        f"(на складе {product.quantity or 0}, остальное уже в корзинах)")
 
 
-def add_to_cart(seller: str, product_id, count, summa, payment_type, customer="", phone="") -> Cart:
+def add_to_cart(seller: str, product_id, count, summa, payment_type, customer="", phone="",
+                kaspi_part=None) -> Cart:
     count, summa, customer, phone = _cart_input(product_id, count, summa, payment_type, customer, phone)
+    kaspi_part = mixed_split(payment_type, summa, kaspi_part)
     with session_scope() as s:
         product = s.get(Product, product_id)
         if not product:
@@ -497,16 +525,17 @@ def add_to_cart(seller: str, product_id, count, summa, payment_type, customer=""
         _check_stock(s, product, count)
         item = Cart(nameProduct=product.name, count=count, summa=summa, sysprice=count * product.price,
                     nameCustomer=customer, phoneNumberCustomer=phone, paymentType=payment_type,
-                    fioSeller=seller, createAt=now_str(), productId=product.id)
+                    kaspiPart=kaspi_part, fioSeller=seller, createAt=now_str(), productId=product.id)
         s.add(item)
         s.flush()
         return item
 
 
 def update_cart_item(seller: str, cart_id: int, product_id, count, summa, payment_type,
-                     customer="", phone="") -> Cart:
+                     customer="", phone="", kaspi_part=None) -> Cart:
     """Изменить позицию в корзине (товар, количество, сумму, оплату, покупателя)."""
     count, summa, customer, phone = _cart_input(product_id, count, summa, payment_type, customer, phone)
+    kaspi_part = mixed_split(payment_type, summa, kaspi_part)
     with session_scope() as s:
         item = s.get(Cart, cart_id)
         if not item or item.fioSeller != seller:
@@ -518,6 +547,7 @@ def update_cart_item(seller: str, cart_id: int, product_id, count, summa, paymen
         item.nameProduct, item.productId = product.name, product.id
         item.count, item.summa, item.sysprice = count, summa, count * product.price
         item.paymentType, item.nameCustomer, item.phoneNumberCustomer = payment_type, customer, phone
+        item.kaspiPart = kaspi_part
         return item
 
 
@@ -538,6 +568,11 @@ class ReceiptLine:
     customer: str = ""
     phone: str = ""
     debt_payment: bool = False
+    kaspi: int = None  # «Аралас»: сколько Kaspi
+
+    @property
+    def payment_text(self) -> str:
+        return payment_text(self.payment, self.summa, self.kaspi)
 
     @property
     def price(self) -> int:
@@ -564,7 +599,8 @@ class Receipt:
     def by_type(self) -> dict:
         totals = {}
         for line in self.lines:
-            totals[line.payment] = totals.get(line.payment, 0) + line.summa
+            for kind, amount in split_amounts(line.payment, line.summa, line.kaspi).items():
+                totals[kind] = totals.get(kind, 0) + amount
         return totals
 
     @property
@@ -579,7 +615,7 @@ class Receipt:
 def _receipt(s, seller: str, created: str, rows) -> Receipt:
     shop = s.scalar(select(Seller.nameShop).where(Seller.name == seller)) or ""
     lines = [ReceiptLine(r.nameProduct, r.count, r.summa, r.paymentType, r.nameCustomer or "",
-                         r.phoneNumberCustomer or "", bool(getattr(r, "isDebtPayment", False)))
+                         r.phoneNumberCustomer or "", bool(getattr(r, "isDebtPayment", False)), r.kaspiPart)
              for r in rows]
     return Receipt(created=created, seller=seller, shop=shop, lines=lines)
 
@@ -631,6 +667,13 @@ def checkout(seller: str) -> CheckoutResult:
                 it.nameCustomer = name
             if phone and not (it.phoneNumberCustomer or "").strip():
                 it.phoneNumberCustomer = phone
+        for it in items:
+            if it.paymentType == MIXED:
+                try:
+                    mixed_split(MIXED, it.summa, it.kaspiPart)
+                except AppError:
+                    raise AppError(f"«{it.nameProduct}» — оплата «Аралас»: выберите позицию в корзине и укажите, "
+                                   "сколько оплачено Kaspi.") from None
         ts = now_str()
         result = CheckoutResult(total=0, debt_total=0)
         result.receipt = _receipt(s, seller, ts, items)
@@ -640,7 +683,8 @@ def checkout(seller: str) -> CheckoutResult:
             result.total += it.summa
             if it.paymentType == DEBT:
                 result.debt_total += it.summa
-            result.lines.append(f"{it.nameProduct} × {it.count} = {money(it.summa)} ({it.paymentType})")
+            result.lines.append(f"{it.nameProduct} × {it.count} = {money(it.summa)} "
+                                f"({payment_text(it.paymentType, it.summa, it.kaspiPart)})")
             s.delete(it)
         for pid, count in need.items():
             products[pid].quantity -= count
@@ -667,16 +711,19 @@ def list_debts(search=""):
 
 def payment_label(order) -> str:
     """Как показывать тип оплаты заказа: «Каспи (долг)» для оплаты долга."""
+    text = payment_text(order.paymentType, order.summa, getattr(order, "kaspiPart", None))
     if getattr(order, "isDebtPayment", False) and order.paymentType != PAID:
-        return f"{order.paymentType} (долг)"
-    return order.paymentType
+        return f"{text} (долг)"
+    return text
 
 
-def pay_debt(seller: str, debt_id: int, amount, method: str = CASH) -> int:
-    """Принять оплату долга (можно частично) наличными/Каспи/смешанно. Возвращает остаток долга."""
+def pay_debt(seller: str, debt_id: int, amount, method: str = CASH, kaspi_part=None) -> int:
+    """Принять оплату долга (можно частично) наличными/Каспи/смешанно. Возвращает остаток долга.
+    kaspi_part — для «Аралас»: сколько из суммы оплачено Kaspi."""
     amount = _int(amount, "Сумма оплаты", 1)
     if method not in DEBT_PAY_TYPES:
         raise AppError("Выберите, как оплачен долг")
+    kaspi_part = mixed_split(method, amount, kaspi_part)
     with session_scope() as s:
         debt = s.get(Debt, debt_id, with_for_update=True)
         if not debt or debt.summa <= 0:
@@ -688,7 +735,8 @@ def pay_debt(seller: str, debt_id: int, amount, method: str = CASH) -> int:
         cost_part = debt.sysprice if fully else round(debt.sysprice * amount / debt.summa)
         s.add(Order(nameProduct=debt.nameProduct, count=debt.count if fully else 0, summa=amount,
                     sysprice=cost_part, nameCustomer=debt.nameCustomer,
-                    phoneNumberCustomer=debt.phoneNumberCustomer, paymentType=method, isDebtPayment=True,
+                    phoneNumberCustomer=debt.phoneNumberCustomer, paymentType=method, kaspiPart=kaspi_part,
+                    isDebtPayment=True,
                     fioSeller=seller, createAt=now_str(), productId=debt.productId))
         if fully:
             s.delete(debt)
@@ -745,7 +793,8 @@ class DayReport:
     revenue: int = 0
     cost: int = 0
     expenses: int = 0
-    by_type: dict = field(default_factory=dict)   # способ оплаты → сумма (вместе с оплатами долгов)
+    by_type: dict = field(default_factory=dict)   # способ оплаты → сумма (вместе с оплатами долгов);
+    # «Аралас» разложен на Наличку и Kaspi, под MIXED — только старые записи без разбивки
     debt_paid: int = 0                              # из выручки — оплаты старых долгов
     new_debts: int = 0
     debts_total: int = 0
@@ -768,6 +817,15 @@ def day_report(day=None) -> DayReport:
                    func.coalesce(func.sum(Order.sysprice), 0))
             .where(Order.createAt.like(like)).group_by(Order.paymentType, Order.isDebtPayment)
         ).all()
+        # «Аралас» с разбивкой: сумма и Kaspi-часть — раскладываем на Наличку и Kaspi
+        mixed_sum, mixed_kaspi = s.execute(
+            select(func.coalesce(func.sum(Order.summa), 0), func.coalesce(func.sum(Order.kaspiPart), 0))
+            .where(Order.createAt.like(like), Order.paymentType == MIXED, Order.kaspiPart.isnot(None))
+        ).one()
+        mixed_sum, mixed_kaspi = int(mixed_sum), int(mixed_kaspi)
+        for kind, amount in ((CASH, mixed_sum - mixed_kaspi), (KASPI, mixed_kaspi), (MIXED, -mixed_sum)):
+            if amount:
+                report.by_type[kind] = report.by_type.get(kind, 0) + amount
         for payment_type, is_debt_payment, summa, cost in rows:
             summa, cost = int(summa), int(cost)
             report.by_type[payment_type] = report.by_type.get(payment_type, 0) + summa
@@ -787,21 +845,21 @@ def day_report(day=None) -> DayReport:
 def format_report(r: DayReport, html=True) -> str:
     b = (lambda t: f"<b>{t}</b>") if html else (lambda t: t)
     t = r.by_type
+    legacy_mixed = [f"  • Аралас: {money(t.get(MIXED))}"] if t.get(MIXED) else []
     return "\n".join([
         b(f"📊 Есеп: {r.day}"),
         "",
         f"{b('Таза пайда:')} {money(r.net)} ₸",
-        f"Жалпы түсім: {money(r.revenue)} ₸",
-        f"  • Kaspi: {money(t.get(KASPI))}",
+        f"Бүгінгі сауда: {money(r.revenue)} ₸",
         f"  • Наличка: {money(t.get(CASH))}",
-        f"  • Аралас: {money(t.get(MIXED))}",
-        f"  Оның ішінде қарыз өтелді: {money(r.debt_paid)}",
-        f"Өзіндік құны: {money(r.cost)} ₸",
-        f"Жалпы пайда: {money(r.gross)} ₸",
-        f"Шығын: {money(r.expenses)} ₸",
+        f"  • Kaspi: {money(t.get(KASPI))}",
+        *legacy_mixed,
+        f"Төленген қарыздар: {money(r.debt_paid)} ₸",
+        f"Себестоимость: {money(r.cost)} ₸",
+        f"Расходы: {money(r.expenses)} ₸",
         "",
-        f"Бүгін қарызға: {money(r.new_debts)} ₸",
-        f"Барлық қарыз: {money(r.debts_total)} ₸",
+        f"Бүгінгі қарыздар: {money(r.new_debts)} ₸",
+        f"Общ қарыз: {money(r.debts_total)} ₸",
     ])
 
 

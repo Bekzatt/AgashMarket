@@ -23,6 +23,8 @@ def receipt_html(r: Receipt) -> str:
     rows = []
     for line in r.lines:
         payment = PAYMENT_NAMES.get(line.payment, line.payment)
+        if line.payment == MIXED and line.kaspi is not None:
+            payment = f"{payment}: Kaspi {money(line.kaspi)} + нал {money(line.summa - line.kaspi)}"
         if line.debt_payment:
             detail = f"оплата долга, {payment}"
         else:

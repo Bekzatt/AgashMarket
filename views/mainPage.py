@@ -1,17 +1,62 @@
-"""Главное окно кассы: боковое меню + страницы (Корзина, Заказы, Склад, Приход, Долги, Расходы, Отчёт)."""
+"""Главное окно кассы: боковое меню + страницы (Корзина, Сауда, Склад, Товар қосу, Қарыздар, Расходы, Отчёт)."""
 from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QFormLayout, QGridLayout, QHBoxLayout, QLineEdit, QListWidget, QMainWindow,
-                             QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+                             QLabel, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 import config
 from model import services
 from model.notifier import notify
-from model.services import DEBT, DEBT_PAY_TYPES, PAYMENT_TYPES, is_ean13, money
+from model.services import DEBT, DEBT_PAY_TYPES, MIXED, PAYMENT_TYPES, is_ean13, money
 from views.barcode import LabelDialog
 from views.receipt import ReceiptDialog
 from views.widgets import (Card, Column, DataTable, RowsModel, WrapLabel, ask, button, combo, date_edit,
                            format_datetime, label, number_box, rule, show_error)
+
+
+# ====================================================================== «Аралас»
+
+class MixedSplit:
+    """Строка формы «Из них Kaspi» для оплаты «Аралас»: Kaspi вводят, наличные = сумма − Kaspi."""
+
+    def __init__(self, form: QFormLayout, total_box):
+        self.total_box = total_box
+        self.kaspi = number_box(0, 100_000_000, " ₸")
+        self.cash = label("", "Muted")
+        self.title = QLabel("Из них Kaspi")
+        self.box = QWidget()
+        box = QVBoxLayout(self.box)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(4)
+        box.addWidget(self.kaspi)
+        box.addWidget(self.cash)
+        form.addRow(self.title, self.box)
+        total_box.valueChanged.connect(self.update)
+        self.kaspi.valueChanged.connect(self.update)
+        self.show_for(None)
+
+    def show_for(self, payment):
+        self.active = payment == MIXED
+        self.title.setVisible(self.active)
+        self.box.setVisible(self.active)
+        self.update()
+
+    def set(self, kaspi):
+        self.kaspi.setValue(kaspi or 0)
+
+    def value(self):
+        return self.kaspi.value() if self.active else None
+
+    def update(self, *_):
+        total, kaspi = self.total_box.value(), self.kaspi.value()
+        if kaspi >= total and total:
+            text, tone = "Kaspi не может быть больше всей суммы", "Warn"
+        else:
+            text, tone = f"Наличными: {money(total - kaspi)} ₸", "Muted"
+        self.cash.setObjectName(tone)
+        self.cash.style().unpolish(self.cash)
+        self.cash.style().polish(self.cash)
+        self.cash.setText(text)
 
 
 # ====================================================================== база страницы
@@ -150,7 +195,7 @@ class CartPage(BasePage):
         Column("Товар", lambda r: r.nameProduct),
         Column("Кол-во", lambda r: r.count, "int"),
         Column("Сумма", lambda r: r.summa, "money"),
-        Column("Оплата", lambda r: r.paymentType),
+        Column("Оплата", services.payment_label),
         Column("Покупатель", lambda r: r.nameCustomer),
         Column("Телефон", lambda r: r.phoneNumberCustomer),
     ]
@@ -195,6 +240,7 @@ class CartPage(BasePage):
         form.addRow("Количество", self.count)
         form.addRow("Сумма продажи", self.summa)
         form.addRow("Тип оплаты", self.payment)
+        self.split = MixedSplit(form, self.summa)
         form.addRow("Покупатель", self.customer)
         form.addRow("Телефон", self.phone)
         card.body.addLayout(form)
@@ -330,6 +376,7 @@ class CartPage(BasePage):
         self.price_hint.setVisible(True)
 
     def _payment_changed(self, text):
+        self.split.show_for(text)
         hint = "Обязательно для «Қарыз»" if text == DEBT else "Необязательно"
         self.customer.setPlaceholderText(hint)
         self.phone.setPlaceholderText(hint)
@@ -397,6 +444,7 @@ class CartPage(BasePage):
         self.count.setValue(item.count)
         self.summa.setValue(item.summa)
         self.payment.setCurrentText(item.paymentType)
+        self.split.set(item.kaspiPart)
         self.customer.setText(item.nameCustomer or "")
         self.phone.setText(item.phoneNumberCustomer or "")
         self._filling = False
@@ -412,9 +460,9 @@ class CartPage(BasePage):
                 self.payment.currentText(), self.customer.text(), self.phone.text())
         try:
             if item:
-                services.update_cart_item(self.seller, item.id, *args)
+                services.update_cart_item(self.seller, item.id, *args, kaspi_part=self.split.value())
             else:
-                services.add_to_cart(self.seller, *args)
+                services.add_to_cart(self.seller, *args, kaspi_part=self.split.value())
         except Exception as ex:
             show_error(self, ex)
             return
@@ -466,7 +514,7 @@ class CartPage(BasePage):
 # ====================================================================== Заказы
 
 class OrdersPage(BasePage):
-    title = "Заказы"
+    title = "Сауда"
     date_filter = "today"
     empty_text = "За эту дату заказов нет. Снимите галочку «За дату», чтобы увидеть все."
     columns = [
@@ -512,7 +560,7 @@ class OrdersPage(BasePage):
 
 class StockPage(BasePage):
     title = "Склад"
-    empty_text = "Склад пуст. Товары появляются здесь после «Прихода»."
+    empty_text = "Склад пуст. Товары появляются здесь после «Товар қосу»."
     search_hint = "Поиск по названию или штрих-коду"
     columns = [
         Column("Название", lambda r: r.name, min_width=190),
@@ -569,7 +617,7 @@ class StockPage(BasePage):
         row.addWidget(self.make_code_btn)
         row.addWidget(self.labels_btn)
         card.body.addLayout(row)
-        card.body.addWidget(label("Новый товар добавляется через «Приход».", "Muted"))
+        card.body.addWidget(label("Новый товар добавляется через «Товар қосу».", "Muted"))
         return card
 
     def on_select(self, obj):
@@ -631,7 +679,7 @@ class StockPage(BasePage):
 # ====================================================================== Приход
 
 class ReceivePage(BasePage):
-    title = "Приход товара"
+    title = "Товар қосу"
     date_filter = "all"
     empty_text = "Приходов нет. Заполните форму справа, чтобы добавить товар на склад."
     columns = [
@@ -676,7 +724,7 @@ class ReceivePage(BasePage):
     def bar_widgets(self):
         if not self.is_admin:
             return []
-        self.clear_btn = button("Очистить приход", "danger", self.clear_shown)
+        self.clear_btn = button("Очистить историю", "danger", self.clear_shown)
         self.clear_btn.setToolTip("Удалить из истории все записи, которые сейчас показаны (с учётом поиска и даты)")
         return [self.clear_btn]
 
@@ -689,7 +737,7 @@ class ReceivePage(BasePage):
             self.clear_btn.setEnabled(bool(rows))
 
     def _delete(self, rows, question):
-        if not rows or not ask(self, "Очистить приход", question + "\nОстаток на складе не изменится."):
+        if not rows or not ask(self, "Очистить историю", question + "\nОстаток на складе не изменится."):
             return
         try:
             count = services.delete_receipts(self.seller, [r.id for r in rows])
@@ -787,7 +835,7 @@ class ReceivePage(BasePage):
 # ====================================================================== Долги
 
 class DebtsPage(BasePage):
-    title = "Долги"
+    title = "Қарыздар"
     empty_text = "Долгов нет."
     columns = [
         Column("Дата", lambda r: r.createAt, "datetime"),
@@ -815,6 +863,8 @@ class DebtsPage(BasePage):
         self.method = combo(DEBT_PAY_TYPES)
         form.addRow("Сумма оплаты", self.amount)
         form.addRow("Как оплачено", self.method)
+        self.split = MixedSplit(form, self.amount)
+        self.method.currentTextChanged.connect(self.split.show_for)
         card.body.addLayout(form)
         row = QHBoxLayout()
         self.full_btn = button("Вся сумма", None, lambda: self.amount.setValue(self.selected().summa))
@@ -839,15 +889,23 @@ class DebtsPage(BasePage):
         debt = self.selected()
         amount = self.amount.value()
         method = self.method.currentText()
-        if not debt or not ask(self, "Оплата долга",
-                               f"Принять {money(amount)} ₸ ({method}) от {debt.nameCustomer}?"):
-            return
+        kaspi = self.split.value()
         try:
-            remaining = services.pay_debt(self.seller, debt.id, amount, method)
+            services.mixed_split(method, amount, kaspi)  # проверить до вопроса «Принять?»
         except Exception as ex:
             show_error(self, ex)
             return
-        notify(f"💳 Қарыз өтелді — {self.seller}\n{debt.nameCustomer}: {money(amount)} ₸ ({method}), "
+        how = services.payment_text(method, amount, kaspi)
+        if not debt or not ask(self, "Оплата долга",
+                               f"Принять {money(amount)} ₸ ({how}) от {debt.nameCustomer}?"):
+            return
+        try:
+            remaining = services.pay_debt(self.seller, debt.id, amount, method, kaspi)
+        except Exception as ex:
+            show_error(self, ex)
+            return
+        self.split.set(0)
+        notify(f"💳 Қарыз өтелді — {self.seller}\n{debt.nameCustomer}: {money(amount)} ₸ ({how}), "
                f"қалды {money(remaining)} ₸")
         msg = "Долг полностью погашен" if remaining == 0 else f"Оплата принята. Остаток: {money(remaining)} ₸"
         QMessageBox.information(self, "Готово", msg)
@@ -958,7 +1016,7 @@ class StatCard(Card):
 
 
 class ReportPage(QWidget):
-    ADMIN_ONLY = ("net", "cost", "gross")  # прибыль и себестоимость продавцу не показываем
+    ADMIN_ONLY = ("net", "cost")  # прибыль и себестоимость продавцу не показываем
 
     def __init__(self, main):
         super().__init__()
@@ -976,23 +1034,32 @@ class ReportPage(QWidget):
         header.addWidget(button("Отправить в Telegram", "primary", self.send))
         root.addLayout(header)
 
-        names = [("net", "Чистая прибыль"), ("revenue", "Выручка"), ("cost", "Себестоимость"),
+        names = [("net", "Таза пайда"), ("revenue", "Бүгінгі сауда"), ("cost", "Себестоимость"),
                  ("expenses", "Расходы"), ("cash", "Наличка"), ("kaspi", "Kaspi"), ("mixed", "Аралас"),
-                 ("paid", "Оплаты долгов"), ("gross", "Валовая прибыль"), ("new_debts", "Новые долги за день"),
-                 ("debts_total", "Всего долгов")]
+                 ("paid", "Төленген қарыздар"), ("new_debts", "Бүгінгі қарыздар"), ("debts_total", "Общ қарыз")]
         if not self.is_admin:
             names = [n for n in names if n[0] not in self.ADMIN_ONLY]
         self.cards = {}
-        grid = QGridLayout()
+        self.grid = grid = QGridLayout()
         grid.setSpacing(14)
-        for i, (key, title) in enumerate(names):
+        for key, title in names:
             self.cards[key] = StatCard(title)
-            grid.addWidget(self.cards[key], i // 4, i % 4)
+        self._layout_cards(hidden={"mixed"})
         for col in range(4):
             grid.setColumnStretch(col, 1)
         root.addLayout(grid)
         root.addStretch()
         self.report = None
+
+    def _layout_cards(self, hidden=()):
+        """Раскладываем карточки по 4 в ряд без пустых мест; hidden — какие не показывать."""
+        for card in self.cards.values():
+            self.grid.removeWidget(card)
+        visible = [card for key, card in self.cards.items() if key not in hidden]
+        for i, card in enumerate(visible):
+            self.grid.addWidget(card, i // 4, i % 4)
+        for key, card in self.cards.items():
+            card.setVisible(key not in hidden)
 
     def on_show(self):
         try:
@@ -1004,11 +1071,13 @@ class ReportPage(QWidget):
         values = {
             "net": (r.net, "good" if r.net >= 0 else "bad"), "revenue": (r.revenue,), "cost": (r.cost,),
             "expenses": (r.expenses,), "cash": (t.get(services.CASH),), "kaspi": (t.get(services.KASPI),),
-            "mixed": (t.get(services.MIXED),), "paid": (r.debt_paid,), "gross": (r.gross,),
+            "mixed": (t.get(services.MIXED),), "paid": (r.debt_paid,),
             "new_debts": (r.new_debts, "bad" if r.new_debts else None), "debts_total": (r.debts_total,),
         }
         for key, card in self.cards.items():
             card.set(*values[key])
+        # «Аралас» уже разложен на Наличку и Kaspi; карточка — только для старых записей без разбивки
+        self._layout_cards(hidden=set() if t.get(services.MIXED) else {"mixed"})
 
     def send(self):
         if not self.report:
@@ -1140,8 +1209,8 @@ _login_window = None  # окно входа после «Выйти» (держ�
 
 class MainWindow(QMainWindow):
     # (название, страница, только для администратора)
-    PAGES = [("Корзина", CartPage, False), ("Заказы", OrdersPage, False), ("Склад", StockPage, False),
-             ("Приход", ReceivePage, False), ("Долги", DebtsPage, False), ("Расходы", ExpensesPage, False),
+    PAGES = [("Корзина", CartPage, False), ("Сауда", OrdersPage, False), ("Склад", StockPage, False),
+             ("Товар қосу", ReceivePage, False), ("Қарыздар", DebtsPage, False), ("Расходы", ExpensesPage, False),
              ("Отчёт", ReportPage, False), ("Пользователи", UsersPage, True)]
 
     def __init__(self, seller):
