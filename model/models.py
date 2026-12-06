@@ -89,6 +89,16 @@ class Seller(Base):
     nameShop = mapped_column("Названия магазина", Unicode, nullable=False)
     name = mapped_column("ФИО", Unicode, nullable=False)
     password = mapped_column("Пароль", Unicode, nullable=False)  # хэш pbkdf2
+    role = mapped_column(String(20), nullable=True)      # "admin" | "seller" (пусто = продавец)
+    isActive = mapped_column(Boolean, nullable=True)     # False — отключён, войти не может
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
+    @property
+    def is_active(self) -> bool:
+        return self.isActive is not False
 
 
 class Expense(Base):

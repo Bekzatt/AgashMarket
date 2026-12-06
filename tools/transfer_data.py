@@ -29,7 +29,7 @@ def main():
     os.environ["DATABASE_URL"] = target_url
     from alembic import command
     from alembic.config import Config
-    from sqlalchemy import create_engine, func, select, text
+    from sqlalchemy import create_engine, func, inspect, select, text
 
     from model.models import Base
 
@@ -47,9 +47,13 @@ def main():
         print("Целевая база не пустая, перенос отменён. Таблицы с данными:", ", ".join(busy))
         return 1
 
+    source_columns = {t: {c["name"] for c in inspect(source).get_columns(t)}
+                      for t in inspect(source).get_table_names()}
     with source.connect() as src, target.begin() as dst:
         for table in tables:
-            rows = [dict(r._mapping) for r in src.execute(select(table))]
+            # в старой базе может не быть колонок, добавленных позже (роль, штрих-код…) — берём только те, что есть
+            columns = [c for c in table.columns if c.name in source_columns.get(table.name, set())]
+            rows = [dict(r._mapping) for r in src.execute(select(*columns))] if columns else []
             if rows:
                 dst.execute(table.insert(), rows)
             print(f"{table.name}: {len(rows)} строк")
@@ -57,6 +61,14 @@ def main():
                 # чтобы новые записи получали id после перенесённых
                 dst.execute(text(f"SELECT setval(pg_get_serial_sequence('\"{table.name}\"', 'id'), "
                                  f"(SELECT MAX(id) FROM \"{table.name}\"))"))
+        # новые колонки, которых не было в старой базе, — заполняем так же, как миграции
+        orders, sellers = Base.metadata.tables["orders"], Base.metadata.tables["sellers"]
+        unset = orders.c.isDebtPayment.is_(None)
+        dst.execute(orders.update().where(unset, orders.c["Тип оплаты"] == "Погашен").values(isDebtPayment=True))
+        dst.execute(orders.update().where(unset).values(isDebtPayment=False))
+        dst.execute(sellers.update().where(sellers.c.role.is_(None)).values(role="seller"))
+        dst.execute(sellers.update().where(sellers.c.isActive.is_(None)).values(isActive=True))
+        dst.execute(sellers.update().where(sellers.c["ФИО"] == "admin").values(role="admin"))
     print("Готово.")
     return 0
 

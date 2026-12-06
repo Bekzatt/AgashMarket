@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from html import escape
 
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import String, cast, delete, func, or_, select
 
 from model.db import session_scope
 from model.models import Cart, Debt, Event, Expense, Order, Product, Seller, TelegramUser, TempProduct
@@ -91,17 +91,126 @@ def _check_password(password: str, stored: str):
     return hmac.compare_digest(password, stored), True
 
 
-def register_seller(shop: str, name: str, password: str, password2: str) -> None:
-    shop = _text(shop, "Название магазина")
-    name = _text(name, "Логин")
+# ---------------------------------------------------------------- пользователи и роли
+
+ADMIN, SELLER = "admin", "seller"
+ROLE_NAMES = {ADMIN: "Администратор", SELLER: "Продавец"}
+
+
+def _check_new_password(password, password2):
     if len(password or "") < 4:
         raise AppError("Пароль должен быть не короче 4 символов")
     if password != password2:
         raise AppError("Пароли не совпадают")
+
+
+def _require_admin(s, actor: str) -> Seller:
+    """Проверка прав: действие доступно только активному администратору."""
+    user = s.scalar(select(Seller).where(Seller.name == actor, Seller.role == ADMIN))
+    if not user or not user.is_active:
+        raise AppError("Это действие доступно только администратору")
+    return user
+
+
+def _active_user(s, actor: str) -> Seller:
+    """Действие доступно любому активному пользователю (продавцу или администратору)."""
+    user = s.scalar(select(Seller).where(Seller.name == actor))
+    if not user or not user.is_active:
+        raise AppError("Учётная запись отключена или не найдена")
+    return user
+
+
+def is_admin(name: str) -> bool:
     with session_scope() as s:
-        if s.scalar(select(Seller.id).where(Seller.name == name)):
-            raise AppError(f"Пользователь «{name}» уже существует")
-        s.add(Seller(nameShop=shop, name=name, password=hash_password(password)))
+        user = s.scalar(select(Seller).where(Seller.name == name, Seller.role == ADMIN))
+        return bool(user and user.is_active)
+
+
+def has_admin() -> bool:
+    with session_scope() as s:
+        return s.scalar(select(func.count(Seller.id)).where(Seller.role == ADMIN, Seller.isActive.isnot(False))) > 0
+
+
+def _new_user(s, shop, name, role, password, password2) -> Seller:
+    shop = _text(shop, "Название магазина")
+    name = _text(name, "Логин")
+    if role not in ROLE_NAMES:
+        raise AppError("Выберите роль")
+    _check_new_password(password, password2)
+    if s.scalar(select(Seller.id).where(Seller.name == name)):
+        raise AppError(f"Пользователь «{name}» уже существует")
+    user = Seller(nameShop=shop, name=name, password=hash_password(password), role=role, isActive=True)
+    s.add(user)
+    s.flush()
+    return user
+
+
+def create_first_admin(shop, name, password, password2) -> Seller:
+    """Только когда в базе ещё нет ни одного администратора (первый запуск)."""
+    with session_scope() as s:
+        if s.scalar(select(func.count(Seller.id)).where(Seller.role == ADMIN, Seller.isActive.isnot(False))):
+            raise AppError("Администратор уже есть. Новых пользователей создаёт администратор.")
+        existing = s.scalar(select(Seller).where(Seller.name == (name or "").strip()))
+        if existing:  # логин уже есть (например, старый продавец) — делаем его админом с новым паролем
+            _check_new_password(password, password2)
+            existing.role, existing.isActive = ADMIN, True
+            existing.password = hash_password(password)
+            return existing
+        return _new_user(s, shop, name, ADMIN, password, password2)
+
+
+def list_users(search=""):
+    with session_scope() as s:
+        q = _search(select(Seller), [Seller.name, Seller.nameShop], search)
+        # сначала активные, среди них админы, дальше по логину (сортируем здесь: MS SQL не умеет ORDER BY по условию)
+        return sorted(s.scalars(q), key=lambda u: (not u.is_active, not u.is_admin, u.name.lower()))
+
+
+def create_user(actor: str, shop, name, role, password, password2) -> Seller:
+    with session_scope() as s:
+        _require_admin(s, actor)
+        return _new_user(s, shop, name, role, password, password2)
+
+
+def _active_admins(s) -> int:
+    return s.scalar(select(func.count(Seller.id)).where(Seller.role == ADMIN, Seller.isActive.isnot(False)))
+
+
+def update_user(actor: str, user_id: int, shop, role, password="", password2="") -> Seller:
+    """Изменить магазин и роль; пароль — только если введён."""
+    shop = _text(shop, "Название магазина")
+    if role not in ROLE_NAMES:
+        raise AppError("Выберите роль")
+    with session_scope() as s:
+        admin = _require_admin(s, actor)
+        user = s.get(Seller, user_id)
+        if not user:
+            raise AppError("Пользователь не найден")
+        if user.role == ADMIN and role != ADMIN:
+            if user.id == admin.id:
+                raise AppError("Нельзя снять права администратора с самого себя")
+            if user.is_active and _active_admins(s) <= 1:
+                raise AppError("Должен остаться хотя бы один администратор")
+        if password or password2:
+            _check_new_password(password, password2)
+            user.password = hash_password(password)
+        user.nameShop, user.role = shop, role
+        return user
+
+
+def set_user_active(actor: str, user_id: int, active: bool) -> Seller:
+    with session_scope() as s:
+        admin = _require_admin(s, actor)
+        user = s.get(Seller, user_id)
+        if not user:
+            raise AppError("Пользователь не найден")
+        if not active:
+            if user.id == admin.id:
+                raise AppError("Нельзя отключить самого себя")
+            if user.role == ADMIN and _active_admins(s) <= 1:
+                raise AppError("Должен остаться хотя бы один администратор")
+        user.isActive = bool(active)
+        return user
 
 
 def login(name: str, password: str):
@@ -112,6 +221,8 @@ def login(name: str, password: str):
         for seller in s.scalars(select(Seller).where(Seller.name == name)):
             ok, legacy = _check_password(password, seller.password)
             if ok:
+                if not seller.is_active:
+                    raise AppError("Учётная запись отключена. Обратитесь к администратору.")
                 if legacy:  # старый пароль открытым текстом — сразу заменяем на хэш
                     seller.password = hash_password(password)
                 return seller
@@ -147,9 +258,21 @@ def list_receipts(search="", day=None):
         return list(s.scalars(q))
 
 
+def delete_receipts(actor: str, ids) -> int:
+    """Удалить записи из истории прихода (только администратор). Остаток на складе не меняется."""
+    ids = list(ids)
+    with session_scope() as s:
+        _require_admin(s, actor)
+        deleted = 0
+        for i in range(0, len(ids), 1000):  # MS SQL: не больше ~2100 параметров в запросе
+            deleted += s.execute(delete(TempProduct).where(TempProduct.id.in_(ids[i:i + 1000]))).rowcount
+        return deleted
+
+
 def receive_product(seller: str, name, quantity, price, description="", barcode="") -> Product:
     """Приход товара: запись в историю + прибавить количество на складе (или создать товар).
-    barcode — необязательно: заводской штрих-код, запишется товару, если у него кода ещё нет."""
+    barcode — необязательно: заводской штрих-код, запишется товару, если у него кода ещё нет.
+    price = 0 для существующего товара — закупочная цена не меняется (продавец её не видит)."""
     name = _text(name, "Название")
     quantity = _int(quantity, "Количество", 1)
     price = _int(price, "Цена")
@@ -157,7 +280,10 @@ def receive_product(seller: str, name, quantity, price, description="", barcode=
     barcode = normalize_barcode(barcode)
     ts = now_str()
     with session_scope() as s:
+        _active_user(s, seller)
         existing = s.scalar(select(Product).where(Product.name == name))
+        if existing and not price:
+            price = existing.price or 0
         if barcode:
             _check_barcode_free(s, barcode, existing.id if existing else None)
             if existing and existing.barcode and existing.barcode != barcode:
@@ -194,6 +320,7 @@ def update_product(seller: str, product_id: int, quantity, price, description=""
     if barcode is not None:
         barcode = normalize_barcode(barcode)
     with session_scope() as s:
+        _require_admin(s, seller)
         product = s.get(Product, product_id, with_for_update=True)
         if not product:
             raise AppError("Товар не найден")
@@ -254,6 +381,7 @@ def store_barcode(product_id: int) -> str:
 def generate_barcode(seller: str, product_id: int) -> Product:
     """Свой штрих-код для товара без заводского (печатается на этикетке)."""
     with session_scope() as s:
+        _require_admin(s, seller)
         product = s.get(Product, product_id, with_for_update=True)
         if not product:
             raise AppError("Товар не найден")
@@ -273,6 +401,15 @@ def unit_sale_price(s, product: Product):
     last = s.scalar(select(Order).where(Order.productId == product.id, Order.isDebtPayment.isnot(True),
                                         Order.count > 0, Order.summa > 0).order_by(Order.id.desc()).limit(1))
     return round(last.summa / last.count) if last else None
+
+
+def product_sale_price(product_id):
+    """Цена продажи 1 шт для формы корзины (None — неизвестна, продавец вводит сумму сам)."""
+    if not product_id:
+        return None
+    with session_scope() as s:
+        product = s.get(Product, product_id)
+        return unit_sale_price(s, product) if product else None
 
 
 @dataclass
@@ -486,6 +623,14 @@ def checkout(seller: str) -> CheckoutResult:
                 raise AppError(f"Товар (id {pid}) удалён со склада")
             if (product.quantity or 0) < count:
                 raise AppError(f"На складе «{product.name}» осталось {product.quantity or 0} шт, а нужно {count}")
+        # покупатель один на весь заказ: имя/телефон, введённые хотя бы у одной позиции, — всем остальным
+        name = next((it.nameCustomer.strip() for it in items if (it.nameCustomer or "").strip()), "")
+        phone = next((it.phoneNumberCustomer.strip() for it in items if (it.phoneNumberCustomer or "").strip()), "")
+        for it in items:
+            if name and not (it.nameCustomer or "").strip():
+                it.nameCustomer = name
+            if phone and not (it.phoneNumberCustomer or "").strip():
+                it.phoneNumberCustomer = phone
         ts = now_str()
         result = CheckoutResult(total=0, debt_total=0)
         result.receipt = _receipt(s, seller, ts, items)
@@ -573,6 +718,7 @@ def save_expense(seller: str, expense_id, name, summa, description="") -> Expens
                               updateAt=ts, updatedBy=seller, createAt=ts, createdBy=seller)
             s.add(expense)
         else:
+            _require_admin(s, seller)
             expense = s.get(Expense, expense_id)
             if not expense:
                 raise AppError("Расход не найден")
@@ -582,8 +728,9 @@ def save_expense(seller: str, expense_id, name, summa, description="") -> Expens
         return expense
 
 
-def delete_expense(expense_id: int) -> None:
+def delete_expense(seller: str, expense_id: int) -> None:
     with session_scope() as s:
+        _require_admin(s, seller)
         expense = s.get(Expense, expense_id)
         if not expense:
             raise AppError("Расход не найден")

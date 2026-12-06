@@ -1,4 +1,5 @@
-"""Окно входа и регистрации продавца."""
+"""Окно входа. Регистрации нет: пользователей создаёт администратор (раздел «Пользователи»).
+Только если в базе ещё нет ни одного администратора, окно предлагает его создать."""
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QFormLayout, QHBoxLayout, QLineEdit, QMessageBox, QStackedWidget, QVBoxLayout, QWidget
@@ -31,8 +32,13 @@ class AuthWindow(QWidget):
         self.pages = QStackedWidget()
         self.pages.setStyleSheet("QStackedWidget { background: transparent; }")
         self.pages.addWidget(self._login_form())
-        self.pages.addWidget(self._register_form())
+        self.pages.addWidget(self._admin_form())
         card.body.addWidget(self.pages)
+        try:
+            first_run = not services.has_admin()
+        except Exception:
+            first_run = False
+        self._switch(1 if first_run else 0)
 
         outer = QVBoxLayout(self)
         row = QHBoxLayout()
@@ -56,31 +62,32 @@ class AuthWindow(QWidget):
         form.addRow("Логин", self.login_name)
         form.addRow("Пароль", self.login_pass)
         form.addRow(button("Кіру / Войти", "primary", self.do_login))
-        form.addRow(button("Нет аккаунта? Тіркелу", "link", lambda: self._switch(1)))
+        form.addRow(label("Нет учётной записи? Её создаёт администратор.", "Muted"))
         form.addRow(button("Шығу / Выход", None, self.close))
         return page
 
-    def _register_form(self):
+    def _admin_form(self):
+        """Первый запуск: в базе нет администратора — создаём его."""
         page = QWidget()
         form = QFormLayout(page)
         form.setContentsMargins(0, 8, 0, 0)
         form.setVerticalSpacing(12)
         self.reg_shop = QLineEdit(placeholderText="Дүкен атауы")
-        self.reg_name = QLineEdit(placeholderText="Логин")
+        self.reg_name = QLineEdit(text="admin")
         self.reg_pass = QLineEdit(placeholderText="Минимум 4 символа", echoMode=QLineEdit.Password)
         self.reg_pass2 = QLineEdit(placeholderText="Повторите пароль", echoMode=QLineEdit.Password)
-        self.reg_pass2.returnPressed.connect(self.do_register)
+        self.reg_pass2.returnPressed.connect(self.do_create_admin)
         form.addRow("Магазин", self.reg_shop)
         form.addRow("Логин", self.reg_name)
         form.addRow("Пароль", self.reg_pass)
         form.addRow("Повтор", self.reg_pass2)
-        form.addRow(button("Тіркелу / Зарегистрироваться", "primary", self.do_register))
-        form.addRow(button("← Уже есть аккаунт", "link", lambda: self._switch(0)))
+        form.addRow(button("Создать администратора", "primary", self.do_create_admin))
         return page
 
     def _switch(self, index):
         self.pages.setCurrentIndex(index)
-        self.subtitle.setText("Войдите, чтобы продолжить" if index == 0 else "Новый продавец")
+        self.subtitle.setText("Войдите, чтобы продолжить" if index == 0
+                              else "Первый запуск: создайте администратора")
 
     # ------------------------------------------------------------ действия
     def do_login(self):
@@ -98,14 +105,15 @@ class AuthWindow(QWidget):
         self.main_window.show()
         self.close()
 
-    def do_register(self):
+    def do_create_admin(self):
         try:
-            services.register_seller(self.reg_shop.text(), self.reg_name.text(),
-                                     self.reg_pass.text(), self.reg_pass2.text())
+            services.create_first_admin(self.reg_shop.text(), self.reg_name.text(),
+                                        self.reg_pass.text(), self.reg_pass2.text())
         except Exception as ex:
             show_error(self, ex)
             return
-        QMessageBox.information(self, "Готово", f"Продавец «{self.reg_name.text().strip()}» зарегистрирован")
+        QMessageBox.information(self, "Готово", f"Администратор «{self.reg_name.text().strip()}» создан. "
+                                                "Продавцов добавьте в разделе «Пользователи».")
         self.login_name.setText(self.reg_name.text().strip())
         for w in (self.reg_shop, self.reg_name, self.reg_pass, self.reg_pass2):
             w.clear()

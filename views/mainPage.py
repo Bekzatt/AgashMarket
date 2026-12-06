@@ -22,12 +22,15 @@ class BasePage(QWidget):
     has_search = True
     date_filter = None  # None | "today" | "all" — есть ли фильтр по дате и включён ли он по умолчанию
     empty_text = "Записей нет"
+    search_hint = "Поиск по названию, покупателю, телефону"
 
     def __init__(self, main):
         super().__init__()
         self.main = main
         self.seller = main.seller.name
-        self.model = RowsModel(self.columns, self.muted_if)
+        self.is_admin = main.is_admin
+        columns = [c for c in self.columns if self.is_admin or not c.admin_only]
+        self.model = RowsModel(columns, self.muted_if)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 24)
@@ -42,7 +45,7 @@ class BasePage(QWidget):
 
         bar = QHBoxLayout()
         bar.setSpacing(10)
-        self.search = QLineEdit(placeholderText="Поиск по названию, покупателю, телефону")
+        self.search = QLineEdit(placeholderText=self.search_hint)
         self.search.setClearButtonEnabled(True)
         self.search.setMaximumWidth(340)
         self._search_timer = QTimer(self, singleShot=True, interval=300)
@@ -155,6 +158,9 @@ class CartPage(BasePage):
     def __init__(self, main):
         self.editing = False
         self.last_receipt = None
+        self._filling = False      # форму заполняет программа — сумму не пересчитываем
+        self._price_pid = None     # для какого товара определена цена
+        self._unit_price = None    # цена продажи 1 шт выбранного товара (None — неизвестна)
         super().__init__(main)
 
     def fetch(self, search, day):
@@ -192,6 +198,12 @@ class CartPage(BasePage):
         form.addRow("Покупатель", self.customer)
         form.addRow("Телефон", self.phone)
         card.body.addLayout(form)
+        self.price_hint = WrapLabel("", "Muted")
+        self.price_hint.setVisible(False)
+        card.body.addWidget(self.price_hint)
+        self.product.currentTextChanged.connect(self._product_changed)
+        self.count.valueChanged.connect(self._count_changed)
+        self.summa.valueChanged.connect(self._update_price_hint)
         self.submit_btn = button("Добавить в корзину", "primary", self.submit)
         card.body.addWidget(self.submit_btn)
         row = QHBoxLayout()
@@ -278,6 +290,45 @@ class CartPage(BasePage):
                 break
         self.scan.setFocus()
 
+    # --- цена продажи: при выборе товара и смене количества сумма = цена × количество
+    def _product_changed(self, *_):
+        pid = self._product_id()
+        if pid != self._price_pid:
+            self._price_pid = pid
+            try:
+                self._unit_price = services.product_sale_price(pid)
+            except Exception:
+                self._unit_price = None
+            if not self._filling and self._unit_price:
+                self.summa.setValue(self._unit_price * self.count.value())
+        self._update_price_hint()
+
+    def _count_changed(self, count):
+        if not self._filling and self._unit_price:
+            self.summa.setValue(self._unit_price * count)
+        self._update_price_hint()
+
+    def _update_price_hint(self, *_):
+        if self._price_pid is None:
+            self.price_hint.setVisible(False)
+            return
+        if self._unit_price:
+            full = self._unit_price * self.count.value()
+            text = f"Цена: {money(self._unit_price)} ₸ × {self.count.value()} шт = {money(full)} ₸"
+            diff = self.summa.value() - full
+            if diff < 0:
+                text += f"\nСкидка: {money(-diff)} ₸"
+            elif diff > 0:
+                text += f"\nДороже цены на {money(diff)} ₸"
+            tone = "Warn" if diff else "Muted"
+        else:
+            text, tone = "Цена продажи не задана — введите сумму.", "Warn"
+        self.price_hint.setObjectName(tone)
+        self.price_hint.style().unpolish(self.price_hint)
+        self.price_hint.style().polish(self.price_hint)
+        self.price_hint.setText(text)
+        self.price_hint.setVisible(True)
+
     def _payment_changed(self, text):
         hint = "Обязательно для «Қарыз»" if text == DEBT else "Необязательно"
         self.customer.setPlaceholderText(hint)
@@ -285,6 +336,13 @@ class CartPage(BasePage):
 
     def _load_products(self):
         current = self.product.currentText()
+        self._filling = True
+        try:
+            self._reload_products(current)
+        finally:
+            self._filling = False
+
+    def _reload_products(self, current):
         self.product.clear()
         try:
             products = services.list_products(in_stock_only=True)
@@ -300,12 +358,13 @@ class CartPage(BasePage):
         return self.product.itemData(index) if index >= 0 else None
 
     def _clear_form(self):
+        self._filling = True
         self.product.setCurrentIndex(-1)
         self.product.setEditText("")
         self.count.setValue(1)
         self.summa.setValue(0)
-        self.customer.clear()
-        self.phone.clear()
+        self._filling = False
+        # покупатель остаётся: при оформлении он запишется на все позиции заказа
 
     def _set_mode(self, editing):
         self.editing = editing
@@ -328,6 +387,7 @@ class CartPage(BasePage):
             self._set_mode(False)
             return
         self._set_mode(True)
+        self._filling = True
         index = self.product.findData(item.productId)
         if index < 0:  # товара уже нет в списке «в наличии» — добавим, чтобы можно было сохранить
             self.product.addItem(item.nameProduct, item.productId)
@@ -339,6 +399,8 @@ class CartPage(BasePage):
         self.payment.setCurrentText(item.paymentType)
         self.customer.setText(item.nameCustomer or "")
         self.phone.setText(item.phoneNumberCustomer or "")
+        self._filling = False
+        self._update_price_hint()
 
     def after_refresh(self, rows):
         self.summary.setText(f"Итого: {money(sum(r.summa for r in rows))} ₸")
@@ -388,6 +450,8 @@ class CartPage(BasePage):
         notify(text)
         self.table.clearSelection()
         self._clear_form()
+        self.customer.clear()  # следующий заказ — новый покупатель
+        self.phone.clear()
         self._show_scan_status("")
         self.on_show()
         self.last_receipt = result.receipt
@@ -410,7 +474,7 @@ class OrdersPage(BasePage):
         Column("Товар", lambda r: r.nameProduct),
         Column("Кол-во", lambda r: r.count, "int"),
         Column("Сумма", lambda r: r.summa, "money"),
-        Column("Себест.", lambda r: r.sysprice, "money"),
+        Column("Себест.", lambda r: r.sysprice, "money", admin_only=True),
         Column("Оплата", services.payment_label),
         Column("Покупатель", lambda r: r.nameCustomer),
         Column("Телефон", lambda r: r.phoneNumberCustomer),
@@ -449,10 +513,11 @@ class OrdersPage(BasePage):
 class StockPage(BasePage):
     title = "Склад"
     empty_text = "Склад пуст. Товары появляются здесь после «Прихода»."
+    search_hint = "Поиск по названию или штрих-коду"
     columns = [
         Column("Название", lambda r: r.name, min_width=190),
         Column("Остаток", lambda r: r.quantity, "int"),
-        Column("Цена закуп.", lambda r: r.price, "money"),
+        Column("Цена закуп.", lambda r: r.price, "money", admin_only=True),
         Column("Цена прод.", lambda r: r.salePrice, "money"),
         Column("Штрих-код", lambda r: r.barcode, min_width=128),
         Column("Описание", lambda r: r.description),  # кто и когда обновил — в карточке справа
@@ -465,10 +530,15 @@ class StockPage(BasePage):
         return services.list_products(search)
 
     def after_refresh(self, rows):
-        worth = sum((r.quantity or 0) * (r.price or 0) for r in rows)
-        self.summary.setText(f"{len(rows)} товаров · {money(worth)} ₸")
+        if self.is_admin:
+            worth = sum((r.quantity or 0) * (r.price or 0) for r in rows)
+            self.summary.setText(f"{len(rows)} товаров · {money(worth)} ₸")
+        else:
+            self.summary.setText(f"{len(rows)} товаров")
 
     def build_side(self):
+        if not self.is_admin:
+            return None  # продавец только смотрит остатки
         card = self.side_card("Изменить товар")
         self.selected_name = WrapLabel("Выберите товар в таблице", "Muted")
         card.body.addWidget(self.selected_name)
@@ -503,6 +573,8 @@ class StockPage(BasePage):
         return card
 
     def on_select(self, obj):
+        if not self.is_admin:
+            return
         for w in (self.quantity, self.price, self.sale_price, self.barcode, self.description, self.save_btn):
             w.setEnabled(obj is not None)
         self.make_code_btn.setEnabled(obj is not None and not obj.barcode)
@@ -566,7 +638,7 @@ class ReceivePage(BasePage):
         Column("Дата", lambda r: r.createAt, "datetime"),
         Column("Название", lambda r: r.name),
         Column("Кол-во", lambda r: r.quantity, "int"),
-        Column("Цена закуп.", lambda r: r.price, "money"),
+        Column("Цена закуп.", lambda r: r.price, "money", admin_only=True),
         Column("Описание", lambda r: r.description),
         Column("Принял", lambda r: r.createdBy),
     ]
@@ -596,7 +668,48 @@ class ReceivePage(BasePage):
         self.stock_hint = label("", "Muted")
         card.body.addWidget(self.stock_hint)
         card.body.addWidget(button("Добавить на склад", "primary", self.add))
+        self.delete_btn = button("Удалить выбранную запись", "danger", self.delete_selected)
+        self.delete_btn.setVisible(False)
+        card.body.addWidget(self.delete_btn)
         return card
+
+    def bar_widgets(self):
+        if not self.is_admin:
+            return []
+        self.clear_btn = button("Очистить приход", "danger", self.clear_shown)
+        self.clear_btn.setToolTip("Удалить из истории все записи, которые сейчас показаны (с учётом поиска и даты)")
+        return [self.clear_btn]
+
+    def on_select(self, obj):
+        if hasattr(self, "delete_btn"):
+            self.delete_btn.setVisible(self.is_admin and obj is not None)
+
+    def after_refresh(self, rows):
+        if self.is_admin:
+            self.clear_btn.setEnabled(bool(rows))
+
+    def _delete(self, rows, question):
+        if not rows or not ask(self, "Очистить приход", question + "\nОстаток на складе не изменится."):
+            return
+        try:
+            count = services.delete_receipts(self.seller, [r.id for r in rows])
+        except Exception as ex:
+            show_error(self, ex)
+            return
+        notify(f"🗑 Приход тарихы тазаланды — {self.seller}: {count} жазба")
+        self.table.clearSelection()
+        self.refresh()
+
+    def delete_selected(self):
+        row = self.selected()
+        if row:
+            self._delete([row], f"Удалить запись «{row.name}» ({row.quantity} шт) из истории прихода?")
+
+    def clear_shown(self):
+        rows = list(self.model.rows)
+        filtered = bool(self.search.text().strip()) or self.current_day() is not None
+        what = "показанные записи" if filtered else "всю историю прихода"
+        self._delete(rows, f"Удалить {what} ({len(rows)} шт.)?")
 
     def _barcode_entered(self):
         """Скан в поле «Штрих-код»: известный товар — подставляем название, новый — вводят название."""
@@ -627,8 +740,14 @@ class ReceivePage(BasePage):
         except Exception:
             product = None
         if product:
-            self.stock_hint.setText(f"Есть на складе: {product.quantity or 0} шт. Количество прибавится.")
-            self.price.setValue(product.price or 0)
+            hint = f"Есть на складе: {product.quantity or 0} шт. Количество прибавится."
+            if self.is_admin:
+                self.price.setValue(product.price or 0)
+            else:
+                # закупочную цену продавцу не показываем: 0 — цена не изменится
+                self.price.setValue(0)
+                hint += "\nЦену закупа можно не указывать — останется прежняя."
+            self.stock_hint.setText(hint)
             self.description.setPlaceholderText(product.description or "Необязательно")
         else:
             self.stock_hint.setText("Новый товар будет создан на складе." if text.strip() else "")
@@ -655,7 +774,7 @@ class ReceivePage(BasePage):
             show_error(self, ex)
             return
         notify(f"📥 Приход — {self.seller}\n{product.name}: +{self.quantity.value()} шт "
-               f"по {money(self.price.value())} ₸ (қалдық {product.quantity})")
+               f"по {money(product.price or 0)} ₸ (қалдық {product.quantity})")
         self.name.setEditText("")
         self.barcode.clear()
         self.quantity.setValue(1)
@@ -779,10 +898,17 @@ class ExpensesPage(BasePage):
         return card
 
     def on_select(self, obj):
+        if not self.is_admin:
+            obj = None  # продавец только добавляет расходы
         for w in (self.delete_btn, self.cancel_btn):
             w.setVisible(obj is not None)
-        self.hint.setText("Измените поля и нажмите «Сохранить изменения»." if obj
-                          else "Чтобы изменить или удалить расход, выберите его в таблице.")
+        if obj:
+            hint = "Измените поля и нажмите «Сохранить изменения»."
+        elif self.is_admin:
+            hint = "Чтобы изменить или удалить расход, выберите его в таблице."
+        else:
+            hint = "Изменить или удалить расход может администратор."
+        self.hint.setText(hint)
         self.save_btn.setText("Сохранить изменения" if obj else "Добавить расход")
         self.side_title.setText("Изменить расход" if obj else "Новый расход")
         self.name.setText(obj.name if obj else "")
@@ -790,7 +916,7 @@ class ExpensesPage(BasePage):
         self.description.setText((obj.description or "") if obj else "")
 
     def save(self):
-        obj = self.selected()
+        obj = self.selected() if self.is_admin else None
         try:
             expense = services.save_expense(self.seller, obj.id if obj else None, self.name.text(),
                                             self.amount.value(), self.description.text())
@@ -807,7 +933,7 @@ class ExpensesPage(BasePage):
         if not obj or not ask(self, "Удалить расход", f"Удалить «{obj.name}» на {money(obj.summa)} ₸?"):
             return
         try:
-            services.delete_expense(obj.id)
+            services.delete_expense(self.seller, obj.id)
         except Exception as ex:
             show_error(self, ex)
             return
@@ -832,8 +958,11 @@ class StatCard(Card):
 
 
 class ReportPage(QWidget):
+    ADMIN_ONLY = ("net", "cost", "gross")  # прибыль и себестоимость продавцу не показываем
+
     def __init__(self, main):
         super().__init__()
+        self.is_admin = main.is_admin
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 24)
         root.setSpacing(16)
@@ -851,6 +980,8 @@ class ReportPage(QWidget):
                  ("expenses", "Расходы"), ("cash", "Наличка"), ("kaspi", "Kaspi"), ("mixed", "Аралас"),
                  ("paid", "Оплаты долгов"), ("gross", "Валовая прибыль"), ("new_debts", "Новые долги за день"),
                  ("debts_total", "Всего долгов")]
+        if not self.is_admin:
+            names = [n for n in names if n[0] not in self.ADMIN_ONLY]
         self.cards = {}
         grid = QGridLayout()
         grid.setSpacing(14)
@@ -870,17 +1001,14 @@ class ReportPage(QWidget):
             show_error(self, ex)
             return
         t = r.by_type
-        self.cards["net"].set(r.net, "good" if r.net >= 0 else "bad")
-        self.cards["revenue"].set(r.revenue)
-        self.cards["cost"].set(r.cost)
-        self.cards["expenses"].set(r.expenses)
-        self.cards["cash"].set(t.get(services.CASH))
-        self.cards["kaspi"].set(t.get(services.KASPI))
-        self.cards["mixed"].set(t.get(services.MIXED))
-        self.cards["paid"].set(r.debt_paid)
-        self.cards["gross"].set(r.gross)
-        self.cards["new_debts"].set(r.new_debts, "bad" if r.new_debts else None)
-        self.cards["debts_total"].set(r.debts_total)
+        values = {
+            "net": (r.net, "good" if r.net >= 0 else "bad"), "revenue": (r.revenue,), "cost": (r.cost,),
+            "expenses": (r.expenses,), "cash": (t.get(services.CASH),), "kaspi": (t.get(services.KASPI),),
+            "mixed": (t.get(services.MIXED),), "paid": (r.debt_paid,), "gross": (r.gross,),
+            "new_debts": (r.new_debts, "bad" if r.new_debts else None), "debts_total": (r.debts_total,),
+        }
+        for key, card in self.cards.items():
+            card.set(*values[key])
 
     def send(self):
         if not self.report:
@@ -892,15 +1020,134 @@ class ReportPage(QWidget):
         QMessageBox.information(self, "Telegram", "Отчёт отправлен подписчикам")
 
 
+# ====================================================================== Пользователи (только админ)
+
+class UsersPage(BasePage):
+    title = "Пользователи"
+    empty_text = "Пользователей нет."
+    search_hint = "Поиск по логину или магазину"
+    columns = [
+        Column("Логин", lambda r: r.name, min_width=140),
+        Column("Роль", lambda r: services.ROLE_NAMES.get(r.role, "Продавец")),
+        Column("Магазин", lambda r: r.nameShop),
+        Column("Статус", lambda r: "работает" if r.is_active else "отключён"),
+    ]
+
+    def muted_if(self, obj):
+        return not obj.is_active
+
+    def fetch(self, search, day):
+        return services.list_users(search)
+
+    def after_refresh(self, rows):
+        active = [r for r in rows if r.is_active]
+        self.summary.setText(f"{len(active)} работают · {len(rows) - len(active)} отключено")
+
+    def build_side(self):
+        card = self.side_card("Новый пользователь")
+        self.hint = WrapLabel("Чтобы изменить роль, пароль или отключить пользователя, выберите его в таблице.",
+                              "Muted")
+        card.body.addWidget(self.hint)
+        form = QFormLayout()
+        form.setVerticalSpacing(10)
+        self.login = QLineEdit(placeholderText="Например: aliya")
+        self.shop = QLineEdit(text=self.main.seller.nameShop)
+        self.role = combo(list(services.ROLE_NAMES.values()))
+        self.password = QLineEdit(placeholderText="Минимум 4 символа", echoMode=QLineEdit.Password)
+        self.password2 = QLineEdit(placeholderText="Повторите пароль", echoMode=QLineEdit.Password)
+        form.addRow("Логин", self.login)
+        form.addRow("Магазин", self.shop)
+        form.addRow("Роль", self.role)
+        self.password_label = label("Пароль")
+        form.addRow(self.password_label, self.password)
+        form.addRow("Повтор", self.password2)
+        card.body.addLayout(form)
+        self.save_btn = button("Создать пользователя", "primary", self.save)
+        card.body.addWidget(self.save_btn)
+        row = QHBoxLayout()
+        self.cancel_btn = button("Отменить", None, self.table.clearSelection)
+        self.active_btn = button("Отключить", "danger", self.toggle_active)
+        row.addWidget(self.cancel_btn)
+        row.addWidget(self.active_btn)
+        card.body.addLayout(row)
+        return card
+
+    def _role_key(self):
+        names = {v: k for k, v in services.ROLE_NAMES.items()}
+        return names[self.role.currentText()]
+
+    def on_select(self, obj):
+        editing = obj is not None
+        self.side_title.setText(f"Пользователь «{obj.name}»" if editing else "Новый пользователь")
+        self.hint.setText("Новый пароль вводите, только если хотите его сменить." if editing else
+                          "Чтобы изменить роль, пароль или отключить пользователя, выберите его в таблице.")
+        self.login.setText(obj.name if editing else "")
+        self.login.setEnabled(not editing)  # логин не меняем: по нему подписаны заказы и расходы
+        self.shop.setText(obj.nameShop if editing else self.main.seller.nameShop)
+        self.role.setCurrentText(services.ROLE_NAMES.get(obj.role, "Продавец") if editing else "Продавец")
+        self.password_label.setText("Новый пароль" if editing else "Пароль")
+        self.password.setPlaceholderText("Не менять" if editing else "Минимум 4 символа")
+        self.password.clear()
+        self.password2.clear()
+        self.save_btn.setText("Сохранить изменения" if editing else "Создать пользователя")
+        self.cancel_btn.setVisible(editing)
+        self.active_btn.setVisible(editing)
+        if editing:
+            self.active_btn.setText("Отключить" if obj.is_active else "Включить")
+            self.active_btn.setProperty("kind", "danger" if obj.is_active else "")
+            self.active_btn.style().unpolish(self.active_btn)
+            self.active_btn.style().polish(self.active_btn)
+
+    def save(self):
+        obj = self.selected()
+        try:
+            if obj:
+                user = services.update_user(self.seller, obj.id, self.shop.text(), self._role_key(),
+                                            self.password.text(), self.password2.text())
+                done = f"Изменения для «{user.name}» сохранены"
+            else:
+                user = services.create_user(self.seller, self.shop.text(), self.login.text(), self._role_key(),
+                                            self.password.text(), self.password2.text())
+                done = f"Пользователь «{user.name}» создан"
+        except Exception as ex:
+            show_error(self, ex)
+            return
+        notify(f"👤 {done} — {self.seller}")
+        self.table.clearSelection()
+        self.refresh()
+        QMessageBox.information(self, "Готово", done)
+
+    def toggle_active(self):
+        obj = self.selected()
+        if not obj:
+            return
+        action = "Отключить" if obj.is_active else "Включить"
+        if not ask(self, action, f"{action} пользователя «{obj.name}»?"):
+            return
+        try:
+            services.set_user_active(self.seller, obj.id, not obj.is_active)
+        except Exception as ex:
+            show_error(self, ex)
+            return
+        notify(f"👤 {obj.name}: {'отключён' if obj.is_active else 'включён'} — {self.seller}")
+        self.refresh()
+
+
 # ====================================================================== окно
 
+_login_window = None  # окно входа после «Выйти» (держим ссылку, чтобы его не удалил сборщик мусора)
+
+
 class MainWindow(QMainWindow):
-    PAGES = [("Корзина", CartPage), ("Заказы", OrdersPage), ("Склад", StockPage), ("Приход", ReceivePage),
-             ("Долги", DebtsPage), ("Расходы", ExpensesPage), ("Отчёт", ReportPage)]
+    # (название, страница, только для администратора)
+    PAGES = [("Корзина", CartPage, False), ("Заказы", OrdersPage, False), ("Склад", StockPage, False),
+             ("Приход", ReceivePage, False), ("Долги", DebtsPage, False), ("Расходы", ExpensesPage, False),
+             ("Отчёт", ReportPage, False), ("Пользователи", UsersPage, True)]
 
     def __init__(self, seller):
         super().__init__()
         self.seller = seller
+        self.is_admin = seller.is_admin
         self.setWindowTitle(f"Ағаш базар — {seller.name}")
         self.setWindowIcon(QIcon(str(config.BASE_DIR / "images" / "icon.png")))
         self.resize(1320, 780)
@@ -916,19 +1163,23 @@ class MainWindow(QMainWindow):
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(0, 0, 0, 16)
         side.addWidget(label("Ағаш базар", "Brand"))
-        info = label(f"{seller.name} · {seller.nameShop}", "UserInfo")
+        info = label(f"{seller.name} · {services.ROLE_NAMES.get(seller.role, 'Продавец').lower()}\n"
+                     f"{seller.nameShop}", "UserInfo")
         info.setWordWrap(True)
         side.addWidget(info)
 
         self.nav = QListWidget(objectName="Nav")
         self.nav.setCursor(Qt.PointingHandCursor)
         self.stack = QStackedWidget()
-        for title, page_class in self.PAGES:
+        for title, page_class, admin_only in self.PAGES:
+            if admin_only and not self.is_admin:
+                continue
             self.nav.addItem(title)
             self.stack.addWidget(page_class(self))
         self.nav.currentRowChanged.connect(self.open_page)
         side.addWidget(self.nav, 1)
-        for text, slot in (("Помощь", self.show_help), ("Выйти", self.close)):
+        self._logging_out = False
+        for text, slot in (("Помощь", self.show_help), ("Выйти", self.logout)):
             btn = QPushButton(text, objectName="SideButton")
             btn.setCursor(Qt.PointingHandCursor)
             btn.clicked.connect(slot)
@@ -946,8 +1197,23 @@ class MainWindow(QMainWindow):
     def show_help(self):
         QMessageBox.information(self, "Помощь", config.HELP_TEXT)
 
+    def logout(self):
+        """«Выйти» — выход из учётной записи: возвращаемся на окно входа, касса не закрывается."""
+        if not ask(self, "Выход", f"Выйти из учётной записи «{self.seller.name}»?"):
+            return
+        from views.userAuthView import AuthWindow  # здесь, чтобы не было циклического импорта
+        global _login_window
+        _login_window = AuthWindow()
+        _login_window.login_name.setText(self.seller.name)
+        _login_window.show()
+        _login_window.login_pass.setFocus()
+        self._logging_out = True
+        self.setAttribute(Qt.WA_DeleteOnClose)  # окно больше не нужно — освобождаем память
+        self.close()
+
     def closeEvent(self, event):
-        if not ask(self, "Выход", "Закрыть кассу?"):
+        # крестик окна закрывает кассу целиком; при «Выйти» уже спросили
+        if not self._logging_out and not ask(self, "Выход", "Закрыть кассу?"):
             event.ignore()
             return
         thread = notify(f"🚪 {self.seller.name} кассадан шықты")

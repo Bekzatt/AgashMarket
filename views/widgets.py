@@ -20,6 +20,7 @@ class Column:
     getter: Callable
     kind: str = "text"  # text | int | money | datetime
     min_width: int = 0  # не ужимать колонку уже этого (например, название товара)
+    admin_only: bool = False  # закупочные цены, себестоимость — продавцу не показываем
 
 
 NUMERIC = ("money", "int")
