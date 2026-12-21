@@ -89,6 +89,11 @@ def main():
         return run_bot()
     setup_logging()
     log.info("Запуск кассы, версия %s", version.VERSION)
+    from model.notifier import database_label
+    env_file = config.APP_DIR / ".env"
+    log.info("Настройки: %s (%s), база: %s, BOT_TOKEN: %s", env_file,
+             "найден" if env_file.exists() else "НЕ НАЙДЕН", database_label(),
+             "задан" if config.BOT_TOKEN else "НЕ ЗАДАН")
     sys.excepthook = excepthook
     app = QApplication(sys.argv)
     from views.style import setup_app

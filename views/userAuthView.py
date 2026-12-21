@@ -102,7 +102,7 @@ class AuthWindow(QWidget):
             return
         notify(f"🔑 {seller.name} кассаға кірді")
         self.main_window = MainWindow(seller)
-        self.main_window.show()
+        self.main_window.showMaximized()  # касса — на весь экран
         self.close()
 
     def do_create_admin(self):

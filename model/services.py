@@ -336,6 +336,24 @@ def update_product(seller: str, product_id: int, quantity, price, description=""
         return product, old
 
 
+def delete_product(actor: str, product_id: int) -> Product:
+    """Удалить товар со склада (только администратор). История продаж, долгов и прихода остаётся —
+    там хранится название товара. Нельзя, пока товар лежит в чьей-то корзине."""
+    with session_scope() as s:
+        _require_admin(s, actor)
+        product = s.get(Product, product_id, with_for_update=True)
+        if not product:
+            raise AppError("Товар не найден")
+        in_carts = s.scalar(select(func.count()).select_from(Cart).where(Cart.productId == product.id))
+        if in_carts:
+            raise AppError(f"«{product.name}» сейчас в корзине ({in_carts} поз.). "
+                           "Уберите его из корзины, потом удалите со склада.")
+        s.delete(product)
+        s.flush()
+        s.expunge(product)
+        return product
+
+
 # ---------------------------------------------------------------- штрих-коды
 
 STORE_PREFIX = "29"  # EAN-13 с 20–29 — внутренние коды магазина, с заводскими не совпадают
@@ -707,6 +725,27 @@ def list_debts(search=""):
         q = select(Debt).where(Debt.summa > 0).order_by(Debt.id.desc())
         q = _search(q, [Debt.nameProduct, Debt.nameCustomer, Debt.phoneNumberCustomer], search)
         return list(s.scalars(q))
+
+
+def format_debts_list() -> str:
+    """Все непогашенные долги одним текстом (по покупателям) — копия в Telegram при закрытии кассы."""
+    debts = sorted(list_debts(), key=lambda d: ((d.nameCustomer or "").lower(), d.id))
+    total = sum(d.summa or 0 for d in debts)
+    lines = [f"📋 Қарыздар тізімі — {now_str()[:16]}", f"Общ қарыз: {money(total)} ₸ ({len(debts)} поз.)"]
+    if not debts:
+        lines.append("Қарыз жоқ ✅")
+        return "\n".join(lines)
+    groups = {}
+    for d in debts:
+        key = ((d.nameCustomer or "—").strip(), (d.phoneNumberCustomer or "").strip())
+        groups.setdefault(key, []).append(d)
+    for (name, phone), items in groups.items():
+        lines.append("")
+        lines.append(f"👤 {name}{f' ({phone})' if phone else ''} — {money(sum(d.summa or 0 for d in items))} ₸")
+        for d in items:
+            lines.append(f"  • {d.nameProduct} × {d.count} — {money(d.summa)} ₸, {(d.createAt or '')[:10]}, "
+                         f"{d.fioSeller}")
+    return "\n".join(lines)
 
 
 def payment_label(order) -> str:

@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import QMessageBox, QProgressDialog
 
 import config
 import version
+from model import net
 
 log = logging.getLogger("updater")
 
@@ -72,7 +73,7 @@ def release_from_json(data: dict) -> Optional[Release]:
 
 
 def fetch_latest(repo: str) -> Optional[Release]:
-    with urllib.request.urlopen(_request(API.format(repo=repo)), timeout=15) as resp:
+    with net.urlopen(_request(API.format(repo=repo)), timeout=15) as resp:
         return release_from_json(json.load(resp))
 
 
@@ -89,14 +90,14 @@ def _open_download(url: str):
     """Открывает скачивание. Для приватного репозитория GitHub отвечает переадресацией на
     временную ссылку — по ней идём уже без токена (с токеном хранилище отвечает ошибкой)."""
     if not config.GITHUB_TOKEN:
-        return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=30)
-    opener = urllib.request.build_opener(_NoRedirect)
+        return net.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=30)
+    opener = net.build_opener(_NoRedirect)
     try:
         return opener.open(_request(url, "application/octet-stream"), timeout=30)
     except urllib.error.HTTPError as ex:
         if ex.code in (301, 302, 303, 307, 308) and ex.headers.get("Location"):
             req = urllib.request.Request(ex.headers["Location"], headers={"User-Agent": USER_AGENT})
-            return urllib.request.urlopen(req, timeout=30)
+            return net.urlopen(req, timeout=30)
         raise
 
 

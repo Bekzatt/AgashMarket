@@ -1,4 +1,6 @@
 """Главное окно кассы: боковое меню + страницы (Корзина, Сауда, Склад, Товар қосу, Қарыздар, Расходы, Отчёт)."""
+import logging
+
 from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QFormLayout, QGridLayout, QHBoxLayout, QLineEdit, QListWidget, QMainWindow,
@@ -12,6 +14,8 @@ from views.barcode import LabelDialog
 from views.receipt import ReceiptDialog
 from views.widgets import (Card, Column, DataTable, RowsModel, WrapLabel, ask, button, combo, date_edit,
                            format_datetime, label, number_box, rule, show_error)
+
+log = logging.getLogger(__name__)
 
 
 # ====================================================================== «Аралас»
@@ -617,13 +621,17 @@ class StockPage(BasePage):
         row.addWidget(self.make_code_btn)
         row.addWidget(self.labels_btn)
         card.body.addLayout(row)
+        self.delete_btn = button("Удалить товар", "danger", self.delete)
+        self.delete_btn.setToolTip("Убрать товар со склада. Продажи, долги и история прихода сохраняются.")
+        card.body.addWidget(self.delete_btn)
         card.body.addWidget(label("Новый товар добавляется через «Товар қосу».", "Muted"))
         return card
 
     def on_select(self, obj):
         if not self.is_admin:
             return
-        for w in (self.quantity, self.price, self.sale_price, self.barcode, self.description, self.save_btn):
+        for w in (self.quantity, self.price, self.sale_price, self.barcode, self.description, self.save_btn,
+                  self.delete_btn):
             w.setEnabled(obj is not None)
         self.make_code_btn.setEnabled(obj is not None and not obj.barcode)
         printable = obj is not None and is_ean13(obj.barcode or "")
@@ -673,6 +681,21 @@ class StockPage(BasePage):
             return
         notify(f"✏️ Склад өзгертілді — {self.seller}\n{product.name}: қалдық {old_qty} → {product.quantity}, "
                f"баға {money(old_price)} → {money(product.price)}")
+        self.refresh()
+
+    def delete(self):
+        obj = self.selected()
+        if not obj or not ask(self, "Удалить товар",
+                              f"Удалить «{obj.name}» со склада (остаток {obj.quantity or 0} шт)?\n"
+                              "Продажи, долги и история прихода останутся."):
+            return
+        try:
+            product = services.delete_product(self.seller, obj.id)
+        except Exception as ex:
+            show_error(self, ex)
+            return
+        notify(f"🗑 Склад: «{product.name}» жойылды (қалдық {product.quantity or 0}) — {self.seller}")
+        self.table.clearSelection()
         self.refresh()
 
 
@@ -1285,7 +1308,48 @@ class MainWindow(QMainWindow):
         if not self._logging_out and not ask(self, "Выход", "Закрыть кассу?"):
             event.ignore()
             return
-        thread = notify(f"🚪 {self.seller.name} кассадан шықты")
-        if thread:
-            thread.join(timeout=3)
+        texts = [f"🚪 {self.seller.name} кассадан шықты"]
+        if not self._logging_out:  # касса закрывается — копия всех долгов в бот, чтобы их не потерять
+            try:
+                texts.append(services.format_debts_list())
+            except Exception:
+                log.exception("Не удалось собрать список долгов для Telegram")
+        thread = notify(*texts)
+        if thread and not self._logging_out:  # при «Выйти» программа работает дальше — отправка дойдёт сама
+            self._wait_for_send(thread, debts=len(texts) > 1)
         event.accept()
+
+    SEND_WAIT = 10  # секунд ждём отправку в Telegram при закрытии
+
+    def _wait_for_send(self, thread, debts):
+        """Ждём, пока уведомления уйдут. Не успели — спрашиваем: подождать ещё или закрыть без отправки
+        (иначе при выходе из программы отправка оборвётся и список долгов не дойдёт)."""
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            thread.join(timeout=self.SEND_WAIT)
+        finally:
+            QApplication.restoreOverrideCursor()
+        while thread.is_alive():
+            what = "Список долгов" if debts else "Уведомление о выходе"
+            log.warning("Telegram: %s не отправлено за %s с (нет интернета?)", what.lower(), self.SEND_WAIT)
+            if not debts or not self._ask_wait_more():
+                log.warning("Telegram: касса закрыта без отправки — %s не дошло до бота", what.lower())
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                thread.join(timeout=self.SEND_WAIT)
+            finally:
+                QApplication.restoreOverrideCursor()
+        log.info("Telegram: отправка при закрытии кассы завершена")
+
+    def _ask_wait_more(self) -> bool:
+        box = QMessageBox(QMessageBox.Warning, "Telegram",
+                          f"Список долгов ещё не отправлен в бот за {self.SEND_WAIT} секунд.\n"
+                          "Возможно, нет интернета.\n\n"
+                          "Подождать ещё или закрыть кассу без отправки?\n"
+                          "(Долги в базе сохранятся в любом случае.)", parent=self)
+        wait_btn = box.addButton("Подождать ещё", QMessageBox.AcceptRole)
+        box.addButton("Закрыть без отправки", QMessageBox.RejectRole)
+        box.setDefaultButton(wait_btn)
+        box.exec_()
+        return box.clickedButton() is wait_btn
