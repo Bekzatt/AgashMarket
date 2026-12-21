@@ -42,6 +42,8 @@ MANIFEST
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
+# наш файл сборки exe (написан вручную, нужен build.bat)
+!AgashMarket.spec
 
 # Installer logs
 pip-log.txt
